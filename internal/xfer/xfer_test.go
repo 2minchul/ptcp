@@ -182,20 +182,29 @@ func TestSendAndRecvTree(t *testing.T) {
 		w := newWorld(t)
 		o := Options{Streams: 4, Chunk: testChunk, Verify: verify, Zstd: true}
 		root, files := makeTree(t)
+		sent, got := new(Progress), new(Progress)
 		src, _, err := Scan([]string{root}, ".")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.near.Send(ctxT(t), src, "in", o, new(Progress), quiet); err != nil {
+		if err := w.near.Send(ctxT(t), src, "in", o, sent, quiet); err != nil {
 			t.Fatal(err)
 		}
 		checkTree(t, filepath.Join(w.dir, "in", "tree"), files)
 
 		back := t.TempDir()
-		if err := w.near.Recv(ctxT(t), []string{"in/tree"}, back, o, new(Progress), quiet); err != nil {
+		if err := w.near.Recv(ctxT(t), []string{"in/tree"}, back, o, got, quiet); err != nil {
 			t.Fatal(err)
 		}
 		checkTree(t, filepath.Join(back, "tree"), files)
+
+		want := int64(0)
+		if verify {
+			want = int64(len(files) - 1) // all but the empty one
+		}
+		if a, b := sent.Verified.Load(), got.Verified.Load(); a != want || b != want {
+			t.Errorf("verify=%v: %d and %d files verified, want %d", verify, a, b, want)
+		}
 
 		if !verify { // a second run has nothing to move
 			p := new(Progress)
@@ -279,7 +288,7 @@ func TestVerifyCatchesDiskCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.dirty.Store(true)
-	if err := f.save(testChunk, true); err != nil {
+	if err := errors.Join(f.save(testChunk, true), f.close()); err != nil {
 		t.Fatal(err)
 	}
 	o.Verify = true

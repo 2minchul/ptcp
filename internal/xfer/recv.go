@@ -379,7 +379,10 @@ func (r *receiver) store(b inBlock) error {
 	}
 	r.left.Add(-1)
 	if r.verify {
-		return f.save(r.chunk, true)
+		if err := f.save(r.chunk, false); err != nil {
+			return err
+		}
+		return f.close()
 	}
 	return f.finish()
 }
@@ -427,19 +430,19 @@ func (f *inFile) close() error {
 	return err
 }
 
-// save records which chunks have been written. The final record of a transfer
-// syncs the data first; see state.
-func (f *inFile) save(chunk int, final bool) error {
+// save records which chunks have been written, after syncing them if asked to;
+// see state.
+func (f *inFile) save(chunk int, sync bool) error {
 	f.ckpt.Lock()
 	defer f.ckpt.Unlock()
 	f.mu.Lock()
 	h, have := f.f, append([]byte(nil), f.have...)
 	f.mu.Unlock()
-	if h == nil || !f.dirty.Swap(false) && !final {
+	if h == nil || !f.dirty.Swap(false) && !sync {
 		return nil
 	}
 	st := state{f.meta.Size, f.meta.MTime, chunk, have, ""}
-	if !final {
+	if !sync {
 		st.Boot = bootID()
 	}
 	if st.Boot == "" {
@@ -457,9 +460,6 @@ func (f *inFile) save(chunk int, final bool) error {
 	}
 	if err := replaceFile(tmp, f.path+stateSuffix); err != nil {
 		return err
-	}
-	if final {
-		return f.close()
 	}
 	return nil
 }
@@ -486,7 +486,7 @@ func (r *receiver) closeAll() {
 // check compares SHA-256 digests read back from both disks, then moves the
 // files into place.
 func (r *receiver) check(ctx context.Context, ctl *control) error {
-	r.prog.phase("verifying")
+	r.prog.verifying()
 	mine, err := digests(ctx, len(r.files), func(i int) string {
 		if r.files[i] == nil {
 			return ""
@@ -508,11 +508,12 @@ func (r *receiver) check(ctx context.Context, ctl *control) error {
 		if m.Digest[i] != d {
 			os.Remove(f.path + stateSuffix)
 			os.Remove(f.path + partSuffix)
-			return fatal("%s failed verification; run the transfer again", f.path)
+			return fatal("verification failed: %s differs from the original (SHA-256); the bad copy was removed, run the transfer again", f.path)
 		}
 		if err := f.finish(); err != nil {
 			return FatalError{err}
 		}
 	}
+	r.prog.verified(mine)
 	return nil
 }

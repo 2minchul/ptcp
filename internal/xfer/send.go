@@ -154,6 +154,8 @@ func (s *sender) run(ctx context.Context, ctl *control, streams []*stream) error
 	}
 	g.Go(func() error { readers.Wait(); close(blocks); return nil })
 
+	var sending atomic.Int32
+	sending.Store(int32(len(streams)))
 	for _, st := range streams {
 		g.Go(func() error {
 			var h [frameLen]byte
@@ -179,14 +181,18 @@ func (s *sender) run(ctx context.Context, ctl *control, streams []*stream) error
 			if _, err := st.Write(h[:]); err != nil {
 				return err
 			}
+			if sending.Add(-1) == 0 && s.verify {
+				s.prog.verifying()
+			}
 			return st.flush()
 		})
 	}
 
+	var sums map[int]string
 	if s.verify {
 		g.Go(func() error {
 			d, err := digests(gctx, len(s.src), func(i int) string {
-				if s.src[i].Meta.Dir {
+				if s.src[i].Meta.Dir || s.src[i].Meta.Size == 0 {
 					return ""
 				}
 				return s.src[i].Path
@@ -194,6 +200,7 @@ func (s *sender) run(ctx context.Context, ctl *control, streams []*stream) error
 			if err != nil {
 				return err
 			}
+			sums = d
 			return ctl.send(&message{Digest: d})
 		})
 	}
@@ -220,7 +227,13 @@ func (s *sender) run(ctx context.Context, ctl *control, streams []*stream) error
 	if err != nil {
 		return preferPeer(err, verdict)
 	}
-	return <-verdict
+	if err := <-verdict; err != nil {
+		return err
+	}
+	if s.verify {
+		s.prog.verified(sums) // the receiver compared them before it agreed
+	}
+	return nil
 }
 
 // streamGroup is an errgroup whose failure or cancellation also closes the

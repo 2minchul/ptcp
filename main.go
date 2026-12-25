@@ -306,10 +306,14 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 			return err
 		}
 	}
-	t := time.Since(start)
+	end := time.Now()
+	t := end.Sub(start)
+	if v := prog.VerifyAt.Load(); v > 0 {
+		t = time.Unix(0, v).Sub(start)
+	}
 	moved := prog.Moved.Load()
-	fmt.Printf("done: %s in %.1fs, %.0f Mbps, %d streams, via %s", size(moved), t.Seconds(),
-		float64(moved)*8/t.Seconds()/1e6, *streams, prog.Path.Load())
+	fmt.Printf("done: %s in %.1fs, %s, %d streams, via %s", size(moved), t.Seconds(),
+		speed(float64(moved)/t.Seconds()), *streams, prog.Path.Load())
 	if w := prog.Wire.Load(); w < moved {
 		fmt.Printf(", compressed to %s (%d%%)", size(w), w*100/moved)
 	}
@@ -317,6 +321,11 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 		fmt.Printf(" (%s was already there)", size(s))
 	}
 	fmt.Println()
+	if n := prog.Verified.Load(); *verify && n == 1 {
+		fmt.Printf("verified in %.1fs: SHA-256 is identical on both machines\n  %s\n", (end.Sub(start) - t).Seconds(), prog.SHA256.Load())
+	} else if *verify {
+		fmt.Printf("verified in %.1fs: SHA-256 of all %d files is identical on both machines\n", (end.Sub(start) - t).Seconds(), n)
+	}
 	return nil
 }
 
@@ -330,23 +339,28 @@ func size(n int64) string {
 	return fmt.Sprintf("%.1f KB", float64(n)/1e3)
 }
 
+func speed(bytesPerSec float64) string {
+	return fmt.Sprintf("%.1f MB/s (%.0f Mbps)", bytesPerSec/1e6, bytesPerSec*8/1e6)
+}
+
 // display redraws one status line on a terminal until the returned function
-// is called. When stderr is not a terminal it prints nothing.
+// is called. Where a line cannot be redrawn, as in a log or in Git Bash's own
+// window, it prints a new one now and then.
 func display(p *xfer.Progress) func() {
-	fi, err := os.Stderr.Stat()
-	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
-		return func() {}
+	every, start, end := 500*time.Millisecond, "\r\x1b[K", ""
+	if fi, err := os.Stderr.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		every, start, end = 2*time.Second, "", "\n"
 	}
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(500 * time.Millisecond)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		last, at, rate := int64(0), time.Now(), 0.0
 		for {
 			select {
 			case <-quit:
-				fmt.Fprint(os.Stderr, "\r\x1b[K")
+				fmt.Fprint(os.Stderr, start)
 				return
 			case <-t.C:
 			}
@@ -356,21 +370,21 @@ func display(p *xfer.Progress) func() {
 				rate = r
 			}
 			rate = 0.6*rate + 0.4*r
-			line := fmt.Sprintf("%.0f Mbps", rate*8/1e6)
+			line := speed(rate)
 			if total := p.Total.Load(); total > 0 {
 				have := p.Have()
-				line = fmt.Sprintf("%3d%%  %s / %s  %s", have*100/total, size(have), size(total), line)
+				line = fmt.Sprintf("%3d%%  %s / %s  %s", have*100/total, size(have), size(total), speed(rate))
 				if rate > 1 && have < total {
 					line += fmt.Sprintf("  %s left", time.Duration(float64(total-have)/rate*float64(time.Second)).Round(time.Second))
 				}
 			}
-			if s, _ := p.Phase.Load().(string); s != "" {
-				line += "  " + s
+			if v := p.VerifyAt.Load(); v > 0 {
+				line = fmt.Sprintf("100%%  %s  verifying, %s", size(p.Total.Load()), time.Since(time.Unix(0, v)).Round(time.Second))
 			}
-			if s, _ := p.Path.Load().(string); s != "" {
-				line += "  via " + s
+			if p.Path.Load() == nil {
+				line = "connecting"
 			}
-			fmt.Fprint(os.Stderr, "\r\x1b[K"+line)
+			fmt.Fprint(os.Stderr, start+line+end)
 		}
 	}()
 	return func() { close(quit); <-done }

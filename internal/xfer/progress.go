@@ -1,6 +1,9 @@
 package xfer
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // Progress is updated by a transfer and read by the display. A nil Progress
 // is valid and records nothing.
@@ -11,7 +14,10 @@ type Progress struct {
 	Wire    atomic.Int64 // the same bytes as they crossed the network
 	base    atomic.Int64 // Moved when the current attempt began
 	Path    atomic.Value // string: the route in use
-	Phase   atomic.Value // string
+
+	VerifyAt atomic.Int64 // Unix nanoseconds when verification began, or 0
+	Verified atomic.Int64 // files whose digests matched on both machines
+	SHA256   atomic.Value // string: the digest, when that was a single file
 }
 
 func (p *Progress) add(n int64) {
@@ -41,15 +47,27 @@ func (p *Progress) skip(n int64) {
 	}
 }
 
-func (p *Progress) phase(s string) {
+func (p *Progress) verifying() {
 	if p != nil {
-		p.Phase.Store(s)
+		p.VerifyAt.Store(time.Now().UnixNano())
 	}
 }
 
 // Have is how many of the Total bytes are at the destination.
 func (p *Progress) Have() int64 {
 	return min(p.Skipped.Load()+p.Moved.Load()-p.base.Load(), p.Total.Load())
+}
+
+func (p *Progress) verified(digests map[int]string) {
+	if p == nil {
+		return
+	}
+	p.Verified.Store(int64(len(digests)))
+	if len(digests) == 1 {
+		for _, d := range digests {
+			p.SHA256.Store(d)
+		}
+	}
 }
 
 func (p *Progress) begin(files []FileMeta) {
@@ -60,5 +78,5 @@ func (p *Progress) begin(files []FileMeta) {
 	p.Total.Store(n)
 	p.Skipped.Store(0)
 	p.base.Store(p.Moved.Load())
-	p.phase("")
+	p.VerifyAt.Store(0)
 }
