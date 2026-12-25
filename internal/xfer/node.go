@@ -37,6 +37,8 @@ type Node struct {
 	relayKey []byte
 	tls      *tls.Config
 
+	dialFrom func(ctx context.Context, local net.Addr, addr string) (net.Conn, error)
+
 	mu       sync.Mutex
 	sessions map[string]chan *stream
 }
@@ -47,13 +49,23 @@ func NewNode(name, peer, dir string, paths []string, key []byte) (*Node, error) 
 		return nil, err
 	}
 	return &Node{Name: name, Peer: peer, Dir: dir, Paths: paths, relayKey: auth.RelayKey(key),
-		tls: cfg, sessions: map[string]chan *stream{}}, nil
+		tls: cfg, dialFrom: relay.DialFrom, sessions: map[string]chan *stream{}}, nil
 }
+
+// Route says how file data may travel. The relay is always used to meet.
+type Route int
+
+const (
+	RouteAuto   Route = iota // direct if possible, else through the relay
+	RouteDirect              // direct or not at all
+	RouteRelay
+)
 
 type Options struct {
 	Streams int
 	Chunk   int
 	Verify  bool
+	Route   Route
 	Zstd    bool // compress blocks that get smaller
 }
 
@@ -88,7 +100,7 @@ func (n *Node) client(ctx context.Context, path string) (*relay.Client, error) {
 func (n *Node) Agent(ctx context.Context, ln net.Listener) error {
 	g, ctx := errgroup.WithContext(ctx)
 	if ln != nil {
-		srv := &relay.Server{Key: n.relayKey, LocalName: n.Name, LocalHandler: func(c net.Conn) { n.Handle(ctx, c) }}
+		srv := &relay.Server{Key: n.relayKey, LocalName: n.Name, LocalHandler: func(c net.Conn) { n.Handle(ctx, c, nil) }}
 		context.AfterFunc(ctx, func() { ln.Close() })
 		g.Go(func() error { return srv.Serve(ln) })
 	}
@@ -110,7 +122,7 @@ func (n *Node) register(ctx context.Context, path string) error {
 			err = c.Serve(ctx, n.Name, func() {
 				up = time.Now()
 				log.Printf("connected via %s; %s can send and fetch files until this stops", c.Addr, n.Peer)
-			}, func(conn net.Conn) { n.Handle(ctx, conn) })
+			}, func(conn net.Conn) { n.Handle(ctx, conn, c) })
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -134,8 +146,9 @@ func (n *Node) register(ctx context.Context, path string) error {
 	}
 }
 
-// Handle serves one incoming connection from the peer.
-func (n *Node) Handle(ctx context.Context, c net.Conn) {
+// Handle serves one incoming connection from the peer. via is the relay it
+// came through, or nil if it came straight to this machine.
+func (n *Node) Handle(ctx context.Context, c net.Conn, via *relay.Client) {
 	s, err := secure(ctx, c, n.tls, false)
 	if err != nil {
 		log.Printf("incoming: %v", err)
@@ -158,7 +171,7 @@ func (n *Node) Handle(ctx context.Context, c net.Conn) {
 	}
 	ctl := newControl(s)
 	defer ctl.close()
-	if err := n.serve(ctx, ctl); err != nil {
+	if err := n.serve(ctx, ctl, via); err != nil {
 		log.Printf("transfer failed: %v", err)
 		ctl.sendErr(err)
 		ctl.drain()
@@ -214,12 +227,39 @@ func abortAll(ss []*stream) {
 	}
 }
 
-func (n *Node) serve(ctx context.Context, ctl *control) error {
+func (n *Node) serve(ctx context.Context, ctl *control, via *relay.Client) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	m, err := ctl.recv(ctx)
 	if err != nil {
 		return err
+	}
+	var direct map[int]*stream
+	if p := m.Punch; p != nil {
+		if len(p.Addrs) > MaxStreams {
+			return fatal("stream count %d is out of range", len(p.Addrs))
+		}
+		if via == nil {
+			err = ctl.send(&message{Punch: &offer{Here: true}})
+		} else {
+			h := observe(ctx, via, len(p.Addrs))
+			if err = ctl.send(&message{Punch: &h.offer}); err == nil {
+				// Slightly longer than the peer, whose count decides.
+				direct = n.punch(ctx, h, p.Addrs, false, punchTime+500*time.Millisecond)
+			}
+			h.close()
+			defer func() {
+				for _, s := range direct {
+					s.abort()
+				}
+			}()
+		}
+		if err != nil {
+			return err
+		}
+		if m, err = ctl.recv(ctx); err != nil {
+			return err
+		}
 	}
 	q := m.Req
 	if q == nil {
@@ -235,6 +275,18 @@ func (n *Node) serve(ctx context.Context, ctl *control) error {
 	}
 	id, collect, release := n.session(q.Streams)
 	defer release()
+	if len(q.Direct) > 0 {
+		var ss []*stream
+		for _, i := range q.Direct {
+			if direct[i] == nil {
+				return errors.New("a direct connection was lost")
+			}
+			ss = append(ss, direct[i])
+			delete(direct, i) // the transfer closes it now
+		}
+		defer abortAll(ss)
+		collect = func(context.Context) ([]*stream, error) { return ss, nil }
+	}
 
 	switch q.Op {
 	case "put":
@@ -396,6 +448,62 @@ func (l *link) open(ctx context.Context, session string) (*stream, error) {
 	return s, nil
 }
 
+// lane is how the data of one transfer travels.
+type lane struct {
+	l      *link
+	direct []*stream // punched streams, or none
+	index  []int     // their indexes
+	k      int       // number of streams
+	name   string
+}
+
+func (a *lane) open(ctx context.Context, session string) ([]*stream, error) {
+	if len(a.direct) > 0 {
+		return a.direct, nil
+	}
+	return a.l.openAll(ctx, session, a.k)
+}
+
+func (a *lane) close() { abortAll(a.direct) }
+
+// choose settles the lane before the request is sent.
+func (l *link) choose(ctx context.Context, ctl *control, r Route, k int) (*lane, error) {
+	a := &lane{l: l, k: k, name: "relay " + l.c.Addr}
+	if r == RouteRelay {
+		return a, nil
+	}
+	h := observe(ctx, l.c, k)
+	defer h.close()
+	if err := ctl.send(&message{Punch: &h.offer}); err != nil {
+		return nil, err
+	}
+	m, err := ctl.recv(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if m.Punch == nil {
+		return nil, fatal("unexpected reply")
+	}
+	if m.Punch.Here {
+		a.name = "direct"
+		return a, nil
+	}
+	got := l.n.punch(ctx, h, m.Punch.Addrs, true, punchTime)
+	for i := range k {
+		if got[i] != nil {
+			a.index, a.direct = append(a.index, i), append(a.direct, got[i])
+		}
+	}
+	if len(a.direct) > 0 {
+		a.k, a.name = len(a.direct), "direct"
+	} else if r == RouteDirect {
+		return nil, errNoDirect
+	}
+	return a, nil
+}
+
+var errNoDirect = errors.New("no direct connection could be made; leave out --direct to go through the relay")
+
 func (l *link) openAll(ctx context.Context, session string, k int) ([]*stream, error) {
 	out := make([]*stream, k)
 	g, ctx := errgroup.WithContext(ctx)
@@ -533,15 +641,26 @@ wait:
 
 // retry repeats attempt after network failures. Each attempt resumes, so
 // only attempts that move nothing count against the limit.
-func (n *Node) retry(ctx context.Context, prog *Progress, note func(string), attempt func(context.Context, *link, *control) error) error {
-	connected := false
+func (n *Node) retry(ctx context.Context, o Options, prog *Progress, note func(string), attempt func(context.Context, *lane, *control) error) error {
+	connected, wasDirect := false, false
 	for tries := 0; ; tries++ {
 		before := prog.Moved.Load()
 		l, ctl, err := n.connect(ctx)
 		if err == nil {
 			connected = true
-			prog.Path.Store(l.path)
-			err = attempt(ctx, l, ctl)
+			var a *lane
+			if a, err = l.choose(ctx, ctl, o.Route, o.Streams); err == nil {
+				if len(a.direct) > 0 {
+					wasDirect = true
+				} else if o.Route == RouteAuto && a.name != "direct" {
+					note("no direct connection could be made; sending through the relay")
+				}
+				prog.Path.Store(a.name)
+				err = attempt(ctx, a, ctl)
+				a.close()
+			} else if err == errNoDirect && !wasDirect {
+				err = FatalError{err}
+			}
 			if err != nil && ctx.Err() == nil {
 				ctl.sendErr(err)
 			}
@@ -582,16 +701,16 @@ func ask(ctx context.Context, ctl *control, q *request) (*response, error) {
 // Send copies src into dest on the peer.
 func (n *Node) Send(ctx context.Context, src []Source, dest string, o Options, prog *Progress, note func(string)) error {
 	files := metas(src)
-	return n.retry(ctx, prog, note, func(ctx context.Context, l *link, ctl *control) error {
+	return n.retry(ctx, o, prog, note, func(ctx context.Context, a *lane, ctl *control) error {
 		prog.begin(files)
-		resp, err := ask(ctx, ctl, &request{Op: "put", Dest: dest, Files: files, Chunk: o.Chunk, Streams: o.Streams, Verify: o.Verify})
+		resp, err := ask(ctx, ctl, &request{Op: "put", Dest: dest, Files: files, Chunk: o.Chunk, Streams: a.k, Direct: a.index, Verify: o.Verify})
 		if err != nil {
 			return err
 		}
 		if resp.Need == nil {
 			return fatal("unexpected reply")
 		}
-		streams, err := l.openAll(ctx, resp.Session, o.Streams)
+		streams, err := a.open(ctx, resp.Session)
 		if err != nil {
 			return err
 		}
@@ -603,10 +722,10 @@ func (n *Node) Send(ctx context.Context, src []Source, dest string, o Options, p
 
 // Recv copies paths on the peer into the local directory dir.
 func (n *Node) Recv(ctx context.Context, paths []string, dir string, o Options, prog *Progress, note func(string)) error {
-	return n.retry(ctx, prog, note, func(ctx context.Context, l *link, ctl *control) error {
+	return n.retry(ctx, o, prog, note, func(ctx context.Context, a *lane, ctl *control) error {
 		ctx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
-		resp, err := ask(ctx, ctl, &request{Op: "get", Paths: paths, Chunk: o.Chunk, Streams: o.Streams, Verify: o.Verify, Zstd: o.Zstd})
+		resp, err := ask(ctx, ctl, &request{Op: "get", Paths: paths, Chunk: o.Chunk, Streams: a.k, Direct: a.index, Verify: o.Verify, Zstd: o.Zstd})
 		if err != nil {
 			return err
 		}
@@ -619,7 +738,7 @@ func (n *Node) Recv(ctx context.Context, paths []string, dir string, o Options, 
 		if err := ctl.send(&message{Need: &r.need}); err != nil {
 			return err
 		}
-		streams, err := l.openAll(ctx, resp.Session, o.Streams)
+		streams, err := a.open(ctx, resp.Session)
 		if err != nil {
 			return err
 		}
@@ -635,18 +754,23 @@ func (n *Node) Recv(ctx context.Context, paths []string, dir string, o Options, 
 
 // Bench measures memory-to-memory throughput and returns bits per second as
 // seen by the receiving side.
-func (n *Node) Bench(ctx context.Context, down bool, seconds, streams int, prog *Progress) (float64, error) {
+func (n *Node) Bench(ctx context.Context, down bool, seconds int, o Options, prog *Progress) (float64, error) {
 	l, ctl, err := n.connect(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer ctl.close()
-	prog.Path.Store(l.path)
-	resp, err := ask(ctx, ctl, &request{Op: "bench", Down: down, Seconds: seconds, Streams: streams})
+	a, err := l.choose(ctx, ctl, o.Route, o.Streams)
 	if err != nil {
 		return 0, err
 	}
-	ss, err := l.openAll(ctx, resp.Session, streams)
+	defer a.close()
+	prog.Path.Store(a.name)
+	resp, err := ask(ctx, ctl, &request{Op: "bench", Down: down, Seconds: seconds, Streams: a.k, Direct: a.index})
+	if err != nil {
+		return 0, err
+	}
+	ss, err := a.open(ctx, resp.Session)
 	if err != nil {
 		return 0, err
 	}

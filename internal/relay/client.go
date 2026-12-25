@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"syscall"
 	"time"
 )
 
@@ -15,8 +16,11 @@ type Client struct {
 }
 
 func (c *Client) open(ctx context.Context, h hello, wait time.Duration) (*net.TCPConn, error) {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	nc, err := d.DialContext(ctx, "tcp", c.Addr)
+	return c.openFrom(ctx, &net.Dialer{Timeout: 5 * time.Second}, "tcp", h, wait)
+}
+
+func (c *Client) openFrom(ctx context.Context, d *net.Dialer, network string, h hello, wait time.Duration) (*net.TCPConn, error) {
+	nc, err := d.DialContext(ctx, network, c.Addr)
 	if err != nil {
 		return nil, err
 	}
@@ -74,19 +78,57 @@ func (c *Client) Lookup(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 	defer conn.Close()
+	ip, err := readString(conn)
+	if err == nil && net.ParseIP(ip) == nil {
+		err = errors.New("relay returned an invalid address")
+	}
+	return ip, err
+}
+
+func readString(conn net.Conn) (string, error) {
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	defer conn.SetDeadline(time.Time{})
 	n, err := readByte(conn)
 	if err != nil {
 		return "", err
 	}
-	ip := make([]byte, n)
-	if _, err := io.ReadFull(conn, ip); err != nil {
-		return "", err
+	b := make([]byte, n)
+	_, err = io.ReadFull(conn, b)
+	return string(b), err
+}
+
+// Observe connects from a fresh local port and returns the public address the
+// relay sees. The port can be used again with DialFrom while conn is open.
+func (c *Client) Observe(ctx context.Context) (conn net.Conn, public string, err error) {
+	tc, err := c.openFrom(ctx, reuseDialer(&net.TCPAddr{}), "tcp4", hello{kind: kindObserve}, handshakeTimeout)
+	if err != nil {
+		return nil, "", err
 	}
-	if net.ParseIP(string(ip)) == nil {
-		return "", errors.New("relay returned an invalid address")
+	if public, err = readString(tc); err != nil {
+		tc.Close()
+		return nil, "", err
 	}
-	return string(ip), nil
+	return tc, public, nil
+}
+
+// DialFrom connects to addr from a local address that may already be in use by
+// a connection to somewhere else.
+func DialFrom(ctx context.Context, local net.Addr, addr string) (net.Conn, error) {
+	c, err := reuseDialer(local).DialContext(ctx, "tcp4", addr)
+	if err != nil {
+		return nil, err
+	}
+	tune(c.(*net.TCPConn))
+	return c, nil
+}
+
+func reuseDialer(local net.Addr) *net.Dialer {
+	return &net.Dialer{LocalAddr: local, Control: func(_, _ string, rc syscall.RawConn) (err error) {
+		if e := rc.Control(func(fd uintptr) { err = setReuse(fd) }); e != nil {
+			return e
+		}
+		return err
+	}}
 }
 
 // Serve registers name and calls handler, in its own goroutine, for each

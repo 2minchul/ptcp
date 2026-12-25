@@ -34,7 +34,9 @@ const usage = `ptcp: fast file copy between two machines
   ptcp relay-key                      print the key a relay server needs
   ptcp relay --key-file <file> [--listen :8443]
 
-send, recv and bench also take --streams <n> and --via <path>.
+send, recv and bench connect the two machines directly if their routers allow
+it, and go through the relay otherwise. --direct never uses the relay for file
+data, --relay always does. They also take --streams <n> and --via <path>.
 send and recv also take --verify (compare SHA-256 of both copies) and
 --no-compress (by default, blocks that zstd makes smaller travel compressed).
 `
@@ -254,12 +256,23 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 	via := f.String("via", "", "use only this path")
 	to := f.String("to", "", "destination folder")
 	verify := f.Bool("verify", false, "compare SHA-256 of both copies before finishing")
+	direct := f.Bool("direct", false, "fail rather than send file data through the relay")
+	relayed := f.Bool("relay", false, "always send file data through the relay")
 	raw := f.Bool("no-compress", false, "never compress")
 	down := f.Bool("down", false, "bench: measure from the other machine to this one")
 	secs := f.Int("time", 10, "bench: seconds")
 	pos := parse(f, args)
 	if *streams < 1 || *streams > xfer.MaxStreams {
 		return fmt.Errorf("--streams must be 1 to %d", xfer.MaxStreams)
+	}
+	route := xfer.RouteAuto
+	switch {
+	case *direct && *relayed:
+		return errors.New("--direct and --relay exclude each other")
+	case *direct:
+		route = xfer.RouteDirect
+	case *relayed:
+		route = xfer.RouteRelay
 	}
 	n, err := c.node()
 	if err != nil {
@@ -269,11 +282,11 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 		n.Only = *via
 	}
 	prog := new(xfer.Progress)
-	o := xfer.Options{Streams: *streams, Chunk: defaultChunk, Verify: *verify, Zstd: !*raw}
+	o := xfer.Options{Streams: *streams, Chunk: defaultChunk, Verify: *verify, Zstd: !*raw, Route: route}
 
 	if cmd == "bench" {
 		stop := display(prog)
-		bps, err := n.Bench(ctx, *down, *secs, *streams, prog)
+		bps, err := n.Bench(ctx, *down, *secs, o, prog)
 		stop()
 		if err != nil {
 			return err
@@ -282,7 +295,7 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 		if *down {
 			dir = c.Peer + " -> " + c.Name
 		}
-		fmt.Printf("%s: %.0f Mbps, %d streams, via %s\n", dir, bps/1e6, *streams, prog.Path.Load())
+		fmt.Printf("%s: %.0f Mbps, via %s\n", dir, bps/1e6, prog.Path.Load())
 		return nil
 	}
 	if len(pos) == 0 {
@@ -323,8 +336,8 @@ func transfer(ctx context.Context, cmd string, f *flag.FlagSet, args []string) e
 		t = time.Unix(0, v).Sub(start)
 	}
 	moved := prog.Moved.Load()
-	fmt.Printf("done: %s in %.1fs, %s, %d streams, via %s", size(moved), t.Seconds(),
-		speed(float64(moved)/t.Seconds()), *streams, prog.Path.Load())
+	fmt.Printf("done: %s in %.1fs, %s, via %s", size(moved), t.Seconds(),
+		speed(float64(moved)/t.Seconds()), prog.Path.Load())
 	if w := prog.Wire.Load(); w < moved {
 		fmt.Printf(", compressed to %s (%d%%)", size(w), w*100/moved)
 	}

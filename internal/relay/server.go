@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const maxConns = 512
+const (
+	maxConns    = 512
+	observeHold = 30 * time.Second
+)
 
 type agent struct {
 	conn *net.TCPConn
@@ -104,6 +107,13 @@ func (s *Server) handle(c *net.TCPConn) {
 			return
 		}
 		c.Write(append([]byte{stOK, byte(len(a.ip))}, a.ip...))
+		c.Close()
+	case kindObserve:
+		addr := c.RemoteAddr().String()
+		c.Write(append([]byte{stOK, byte(len(addr))}, addr...))
+		// Held open for a moment: routers drop the port mapping with it.
+		c.SetReadDeadline(time.Now().Add(observeHold))
+		readByte(c)
 		c.Close()
 	default:
 		refuse(c, stBad)

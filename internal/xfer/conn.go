@@ -113,6 +113,7 @@ type message struct {
 	Need   *need          `json:",omitempty"`
 	Digest map[int]string `json:",omitempty"`
 	Result *result        `json:",omitempty"`
+	Punch  *offer         `json:",omitempty"` // from both sides, before the request
 	Ping   bool           `json:",omitempty"`
 }
 
@@ -127,6 +128,7 @@ type request struct {
 	Files   []FileMeta `json:",omitempty"` // put
 	Chunk   int        `json:",omitempty"`
 	Streams int        `json:",omitempty"`
+	Direct  []int      `json:",omitempty"` // use these punched streams, open no others
 	Verify  bool       `json:",omitempty"`
 	Zstd    bool       `json:",omitempty"` // get: compress what you send
 	Down    bool       `json:",omitempty"` // bench: responder sends

@@ -39,6 +39,7 @@ const (
 	kindDial     = 2 // name: agent to reach
 	kindAccept   = 3 // id: from an open event
 	kindLookup   = 4 // name: agent whose public address is wanted
+	kindObserve  = 5 // tells the caller its own public address and port
 )
 
 const (
@@ -97,7 +98,7 @@ func helloMAC(key, challenge, body []byte) []byte {
 }
 
 func (h hello) marshal(key, challenge []byte) ([]byte, error) {
-	if h.kind != kindAccept && h.name == "" || len(h.name) > nameLen {
+	if h.kind != kindAccept && h.kind != kindObserve && h.name == "" || len(h.name) > nameLen {
 		return nil, fmt.Errorf("machine name %q must be 1 to %d bytes", h.name, nameLen)
 	}
 	b := make([]byte, helloBody, helloLen)

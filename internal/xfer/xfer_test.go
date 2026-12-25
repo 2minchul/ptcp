@@ -28,6 +28,7 @@ func quiet(string) {}
 type world struct {
 	dir  string
 	near *Node
+	far  *Node
 	cut  *cutter
 }
 
@@ -99,6 +100,7 @@ func newWorld(t *testing.T) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.far = far
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { far.Agent(ctx, nil); close(done) }()
@@ -180,7 +182,7 @@ func ctxT(t *testing.T) context.Context {
 func TestSendAndRecvTree(t *testing.T) {
 	for _, verify := range []bool{false, true} {
 		w := newWorld(t)
-		o := Options{Streams: 4, Chunk: testChunk, Verify: verify, Zstd: true}
+		o := Options{Route: RouteRelay, Streams: 4, Chunk: testChunk, Verify: verify, Zstd: true}
 		root, files := makeTree(t)
 		sent, got := new(Progress), new(Progress)
 		src, _, err := Scan([]string{root}, ".")
@@ -221,7 +223,7 @@ func TestSendAndRecvTree(t *testing.T) {
 func TestResumeAfterCut(t *testing.T) {
 	for _, down := range []bool{false, true} {
 		w := newWorld(t)
-		o := Options{Streams: 4, Chunk: testChunk}
+		o := Options{Route: RouteRelay, Streams: 4, Chunk: testChunk}
 		data := randomBytes(400 * testChunk)
 		srcDir, dst := t.TempDir(), t.TempDir()
 		if down {
@@ -260,7 +262,7 @@ func TestResumeAfterCut(t *testing.T) {
 
 func TestPeerErrorIsReported(t *testing.T) {
 	w := newWorld(t)
-	err := w.near.Recv(ctxT(t), []string{"nope.bin"}, t.TempDir(), Options{Streams: 2, Chunk: testChunk}, new(Progress), quiet)
+	err := w.near.Recv(ctxT(t), []string{"nope.bin"}, t.TempDir(), Options{Route: RouteRelay, Streams: 2, Chunk: testChunk}, new(Progress), quiet)
 	if !isFatal(err) || !strings.Contains(err.Error(), "nope.bin") {
 		t.Fatalf("got %v", err)
 	}
@@ -268,7 +270,7 @@ func TestPeerErrorIsReported(t *testing.T) {
 
 func TestVerifyCatchesDiskCorruption(t *testing.T) {
 	w := newWorld(t)
-	o := Options{Streams: 2, Chunk: testChunk}
+	o := Options{Route: RouteRelay, Streams: 2, Chunk: testChunk}
 	data := randomBytes(20 * testChunk)
 	p := filepath.Join(t.TempDir(), "f.bin")
 	write(t, p, data)
@@ -315,7 +317,7 @@ func TestDirectThroughEmbeddedRelay(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	for _, n := range []*Node{home, away} {
 		for _, down := range []bool{false, true} {
-			if bps, err := n.Bench(ctx, down, 1, 2, new(Progress)); err != nil || bps <= 0 {
+			if bps, err := n.Bench(ctx, down, 1, Options{Route: RouteRelay, Streams: 2}, new(Progress)); err != nil || bps <= 0 {
 				t.Errorf("%s down=%v: %v %v", n.Name, down, bps, err)
 			}
 		}
@@ -381,7 +383,7 @@ func TestCompression(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, on := range []bool{true, false} {
-		o := Options{Streams: 3, Chunk: testChunk, Zstd: on}
+		o := Options{Route: RouteRelay, Streams: 3, Chunk: testChunk, Zstd: on}
 		dest := map[bool]string{true: "z", false: "raw"}[on]
 		up, down, back := new(Progress), new(Progress), t.TempDir()
 		if err := w.near.Send(ctxT(t), src, dest, o, up, quiet); err != nil {
@@ -428,5 +430,119 @@ func TestStateFromAnotherBootIsDiscarded(t *testing.T) {
 		if got := f.loadState(testChunk) != nil; got != want {
 			t.Errorf("boot %q: usable = %v, want %v", boot, got, want)
 		}
+	}
+}
+
+// router stands in for two NATs that allow simultaneous dials: it joins a dial
+// from A to B with one from B to A, and refuses a dial nobody answers.
+type router struct {
+	mu   sync.Mutex
+	wait map[string]chan net.Conn
+	open int // how many pairs it lets through
+}
+
+func (r *router) dial(ctx context.Context, local net.Addr, addr string) (net.Conn, error) {
+	r.mu.Lock()
+	if ch := r.wait[addr+">"+local.String()]; ch != nil {
+		delete(r.wait, addr+">"+local.String())
+		r.mu.Unlock()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		defer ln.Close()
+		a, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		b, err := ln.Accept()
+		ch <- a
+		return b, err
+	}
+	if r.open == 0 {
+		r.mu.Unlock()
+		return nil, errors.New("refused")
+	}
+	r.open--
+	ch := make(chan net.Conn, 1)
+	r.wait[local.String()+">"+addr] = ch
+	r.mu.Unlock()
+	select {
+	case c := <-ch:
+		return c, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestDirectRoute(t *testing.T) {
+	data := randomBytes(60 * testChunk)
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "f.bin"), data)
+	src, _, err := Scan([]string{filepath.Join(dir, "f.bin")}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		open  int
+		route Route
+		via   string // prefix, or empty for an error
+	}{{4, RouteAuto, "direct"}, {4, RouteDirect, "direct"}, {2, RouteDirect, "direct"}, {0, RouteAuto, "relay"}, {0, RouteDirect, ""}, {4, RouteRelay, "relay"}} {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			r := &router{wait: map[string]chan net.Conn{}, open: c.open}
+			w.near.Paths = w.far.Paths // past the proxy, which would hide the port
+			w.near.dialFrom, w.far.dialFrom = r.dial, r.dial
+			o, p := Options{Streams: 4, Chunk: testChunk, Route: c.route, Verify: true}, new(Progress)
+			err := w.near.Send(ctxT(t), src, "", o, p, quiet)
+			if c.via == "" {
+				if !isFatal(err) || !strings.Contains(err.Error(), "--direct") {
+					t.Fatalf("%+v: got %v", c, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%+v: %v", c, err)
+			}
+			if via := p.Path.Load().(string); !strings.HasPrefix(via, c.via) {
+				t.Errorf("%+v: went via %s", c, via)
+			}
+			if got, _ := os.ReadFile(filepath.Join(w.dir, "f.bin")); !bytes.Equal(got, data) {
+				t.Errorf("%+v: content differs", c)
+			}
+			r.mu.Lock()
+			r.open = c.open
+			r.mu.Unlock()
+			back := t.TempDir()
+			if err := w.near.Recv(ctxT(t), []string{"f.bin"}, back, o, p, quiet); err != nil {
+				t.Fatalf("%+v: recv: %v", c, err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(back, "f.bin")); !bytes.Equal(got, data) {
+				t.Errorf("%+v: received content differs", c)
+			}
+		})
+	}
+}
+
+func TestObserveReportsReusablePort(t *testing.T) {
+	key := auth.NewKey()
+	ln, other := listen(t), listen(t)
+	go (&relay.Server{Key: auth.RelayKey(key)}).Serve(ln)
+	c := &relay.Client{Addr: ln.Addr().String(), Key: auth.RelayKey(key)}
+	h := observe(ctxT(t), c, 3)
+	defer h.close()
+	for i, p := range h.probes {
+		if p == nil || p.LocalAddr().String() != h.offer.Addrs[i] {
+			t.Fatalf("probe %d: %v, relay saw %q", i, p, h.offer.Addrs[i])
+		}
+		x, err := relay.DialFrom(ctxT(t), p.LocalAddr(), other.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x.LocalAddr().String() != h.offer.Addrs[i] {
+			t.Errorf("reused port is %s, want %s", x.LocalAddr(), h.offer.Addrs[i])
+		}
+		x.Close()
 	}
 }
