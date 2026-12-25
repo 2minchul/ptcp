@@ -655,7 +655,7 @@ func (n *Node) retry(ctx context.Context, o Options, prog *Progress, note func(s
 				} else if o.Route == RouteAuto && a.name != "direct" {
 					note("no direct connection could be made; sending through the relay")
 				}
-				prog.Path.Store(a.name)
+				prog.Path.Store(fmt.Sprintf("%s, %d streams", a.name, a.k))
 				err = attempt(ctx, a, ctl)
 				a.close()
 			} else if err == errNoDirect && !wasDirect {
@@ -765,7 +765,7 @@ func (n *Node) Bench(ctx context.Context, down bool, seconds int, o Options, pro
 		return 0, err
 	}
 	defer a.close()
-	prog.Path.Store(a.name)
+	prog.Path.Store(fmt.Sprintf("%s, %d streams", a.name, a.k))
 	resp, err := ask(ctx, ctl, &request{Op: "bench", Down: down, Seconds: seconds, Streams: a.k, Direct: a.index})
 	if err != nil {
 		return 0, err
