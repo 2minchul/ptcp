@@ -1,4 +1,4 @@
-module ptcp
+module github.com/2minchul/ptcp
 
 go 1.26.12
 

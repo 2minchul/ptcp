@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"ptcp/internal/auth"
-	"ptcp/internal/xfer"
+	"github.com/2minchul/ptcp/internal/auth"
+	"github.com/2minchul/ptcp/internal/xfer"
 )
 
 type config struct {

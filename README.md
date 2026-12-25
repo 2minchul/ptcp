@@ -32,11 +32,46 @@ send/recv ── TCP 8개 ── relay ── TCP 8개 ── connect
 
 ## 설치
 
-1. 빌드: `scripts/build.sh` (Go 1.26 이상)
-2. 첫 기기: `ptcp init --name 나 --peer 상대 --path @상대:8443 --path 서버:8443`
-3. 다른 기기: 위에서 출력된 키로 `ptcp init --name 상대 --peer 나 --key ... --listen :8443 --path 서버:8443`
-4. 중계 서버: `scripts/deploy-relay.sh <ssh 대상> 8443 [허용할 IP]...`
-5. PC 상주: 관리자 PowerShell에서 `scripts/install-connect.ps1`. 맥에는 상주시키지 않는다. PC에서 전송을 시작할 때만 맥 터미널에서 `ptcp connect`를 켜 둔다.
+### 1. 명령어 설치
+
+Go 1.26 이상이 필요하다. 1.26.12보다 낮으면 Go가 맞는 버전을 자동으로 내려받는다.
+
+비공개 저장소이므로 기기마다 한 번만 설정한다. GitHub에 등록된 SSH 키로 받게 하는 설정이다.
+
+```bash
+go env -w 'GOPRIVATE=github.com/2minchul/*'
+git config --global url."git@github.com:2minchul/".insteadOf "https://github.com/2minchul/"
+```
+
+설치와 업데이트는 같은 명령이다. 설정 파일은 그대로 유지된다.
+
+```bash
+go install github.com/2minchul/ptcp@latest
+```
+
+`~/go/bin/ptcp`에 설치된다. 명령을 찾지 못하면 PATH에 추가한다(macOS).
+
+```bash
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+```
+
+소스를 받아 둔 폴더에서는 `go install .`으로 설치한다.
+
+### 2. 두 기기 설정
+
+1. 첫 기기: `ptcp init --name 나 --peer 상대 --path 서버:8443`
+2. 다른 기기: 위에서 출력된 키로 `ptcp init --name 상대 --peer 나 --key ... --path 서버:8443`
+3. 확인: `ptcp status`
+
+포트를 열 수 있는 기기가 있으면 직접 연결도 쓸 수 있다. 그 기기의 `init`에 `--listen :8443`을, 상대 기기의 `init`에는 `--path @그기기:8443`을 서버 경로보다 앞에 추가한다.
+
+### 3. 중계 서버와 상주
+
+소스 폴더에서 `scripts/build.sh`로 `dist`를 만든 뒤 진행한다.
+
+- 중계 서버: `scripts/deploy-relay.sh <ssh 대상> 8443 [허용할 IP]...`
+- PC 상주: 관리자 PowerShell에서 `scripts/install-connect.ps1`. PC를 업데이트할 때도 이 스크립트를 다시 실행한다.
+- 맥에는 상주시키지 않는다. PC에서 전송을 시작할 때만 맥 터미널에서 `ptcp connect`를 켜 둔다.
 
 `--listen`은 공유기에서 포트를 열 수 있는 기기에만 쓴다.
 설정 파일은 `~/.ptcp/config.json`이고 키가 들어 있으므로 공유하지 않는다.

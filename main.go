@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
-	"ptcp/internal/auth"
-	"ptcp/internal/relay"
-	"ptcp/internal/xfer"
+	"github.com/2minchul/ptcp/internal/auth"
+	"github.com/2minchul/ptcp/internal/relay"
+	"github.com/2minchul/ptcp/internal/xfer"
 )
 
 const usage = `ptcp: fast file copy between two machines

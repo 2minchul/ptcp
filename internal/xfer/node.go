@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"ptcp/internal/auth"
-	"ptcp/internal/relay"
+	"github.com/2minchul/ptcp/internal/auth"
+	"github.com/2minchul/ptcp/internal/relay"
 )
 
 const (

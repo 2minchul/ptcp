@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"ptcp/internal/auth"
-	"ptcp/internal/relay"
+	"github.com/2minchul/ptcp/internal/auth"
+	"github.com/2minchul/ptcp/internal/relay"
 )
 
 const testChunk = 64 << 10
