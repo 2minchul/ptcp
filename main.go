@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,7 @@ const usage = `ptcp: fast file copy between two machines
   ptcp status                         check every path to the other machine
   ptcp connect                        stay on, so the other machine can send and fetch files
   ptcp init --name <me> --peer <other> --path <host:port>... [--listen :port] [--key <key>]
+  ptcp --version                      print the installed version
   ptcp relay-key                      print the key a relay server needs
   ptcp relay --key-file <file> [--listen :8443]
 
@@ -101,6 +103,15 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return nil
 	case "relay":
 		return relayServer(ctx, f, args)
+	case "version", "-version", "--version":
+		// Stamped by the go command, both for go install and for a build
+		// inside the repository.
+		v := "unknown"
+		if info, ok := debug.ReadBuildInfo(); ok {
+			v = info.Main.Version
+		}
+		fmt.Println("ptcp", v)
+		return nil
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return nil

@@ -37,7 +37,7 @@ send/recv ── TCP 8개 ── relay ── TCP 8개 ── connect
 
 Go 1.26 이상이 필요하다. 1.26.12보다 낮으면 Go가 맞는 버전을 자동으로 내려받는다.
 
-설치와 업데이트는 같은 명령이다. 설정 파일은 그대로 유지된다.
+설치와 업데이트는 같은 명령이다. 설정 파일은 그대로 유지된다. 설치된 버전은 `ptcp --version`으로 확인한다.
 
 ```bash
 go install github.com/2minchul/ptcp@latest
