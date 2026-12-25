@@ -36,20 +36,13 @@ send/recv ── TCP 8개 ── relay ── TCP 8개 ── connect
 
 Go 1.26 이상이 필요하다. 1.26.12보다 낮으면 Go가 맞는 버전을 자동으로 내려받는다.
 
-비공개 저장소이므로 기기마다 한 번만 설정한다. GitHub에 등록된 SSH 키로 받게 하는 설정이다.
-
-```bash
-go env -w 'GOPRIVATE=github.com/2minchul/*'
-git config --global url."git@github.com:2minchul/".insteadOf "https://github.com/2minchul/"
-```
-
 설치와 업데이트는 같은 명령이다. 설정 파일은 그대로 유지된다.
 
 ```bash
 go install github.com/2minchul/ptcp@latest
 ```
 
-`~/go/bin/ptcp`에 설치된다. 명령을 찾지 못하면 PATH에 추가한다(macOS).
+홈 폴더의 `go/bin`에 설치된다. 명령을 찾지 못하면 이 폴더를 PATH에 추가한다. macOS에서는 다음과 같다.
 
 ```bash
 echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
@@ -78,6 +71,19 @@ echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 
 ## 측정 (2026-12-25)
 
+### 맥(Wi-Fi)과 PC(유선) 사이, 중계 경유
+
+`ptcp bench` 6초씩 2회의 평균이다. 단위 Mbps.
+
+| 스트림 | 4 | 8 | 16 |
+|---|---|---|---|
+| 맥에서 PC로 | 847 | 862 | 866 |
+| PC에서 맥으로 | 721 | 728 | 716 |
+
+스트림 수에 따른 차이가 2% 안팎이라 기본값은 8로 둔다.
+
+### PC 한 대에서 중계 왕복
+
 PC에 두 노드를 띄우고 oracle(ARM 1코어)을 왕복한 값이다. 전 구간 암호화 상태이며 회선 양방향을 동시에 쓴다.
 
 | 스트림 | 1 | 4 | 8 | 16 |
@@ -87,4 +93,3 @@ PC에 두 노드를 띄우고 oracle(ARM 1코어)을 왕복한 값이다. 전 �
 - 압축: Go 배포본 묶음(249MB, 28%로 줄어듦)은 약 800Mbps에서 중앙값 2028Mbps로 빨라졌다(7회). 줄지 않는 난수 파일(419MB)은 압축을 켜도 느려지지 않았다(2회).
 - 1GB 파일 전송은 720Mbps였다. 중간 동기화를 없애기 전의 값이다.
 - 4개 이상에서는 oracle CPU가 포화였고 그중 절반 가까이가 steal이었다.
-- 맥과 PC 사이의 실제 경로는 아직 재지 않았다.
